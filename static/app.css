@@ -157,7 +157,7 @@ h1, h2, h3, p { margin: 0; }
 .tabbar button.active { color: var(--accent); }
 .tabbar .i { width: 24px; height: 24px; }
 
-body.immersive .topbar, body.immersive .tabbar, body.immersive .screen-bar { display: none; }
+body.immersive .topbar, body.immersive .tabbar, body.immersive .screen-bar, body.immersive .mouse-bar { display: none; }
 .exit-immersive {
   position: fixed; z-index: 30; top: calc(10px + var(--safe-t)); right: 10px;
   width: 40px; height: 40px; border-radius: 50%;
@@ -204,6 +204,20 @@ body.immersive .topbar, body.immersive .tabbar, body.immersive .screen-bar { dis
   padding: 6px 12px; border-radius: 999px;
   background: rgba(20, 22, 28, .8); color: #e9edf2; font-size: 13px; white-space: nowrap;
 }
+
+/* Vídeo rápido (app Android): o app mostra o vídeo ATRÁS da página. Só a área da imagem fica
+   transparente; em volta dela continua o preto de sempre, e o resto da página continua opaco. */
+html.native-video, html.native-video body, html.native-video .viewport { background: transparent; }
+html.native-video .screen-bar { background: var(--bg); }
+html.native-video #screen-img { visibility: hidden; }
+.video-hole {
+  display: none;
+  position: absolute; left: 0; top: 0;
+  transform-origin: 0 0;
+  pointer-events: none;
+  box-shadow: 0 0 0 100vmax #000;
+}
+html.native-video .video-hole { display: block; }
 
 .mouse-bar { display: flex; gap: 8px; padding: 8px 10px; background: var(--bg); }
 .mbtn {
@@ -284,6 +298,22 @@ body.immersive .topbar, body.immersive .tabbar, body.immersive .screen-bar { dis
   width: 22px; height: 22px; border-radius: 50%;
   background: var(--danger); color: #fff; font-size: 16px; line-height: 22px; font-weight: 700;
 }
+
+.play-card {
+  display: flex; align-items: center; gap: 12px;
+  padding: 12px 14px; border-radius: var(--radius);
+  background: var(--accent-soft); border: 1px solid var(--accent);
+  text-align: left;
+}
+.play-card:active { transform: scale(.99); }
+.play-card > .i { width: 18px; height: 18px; flex: none; color: var(--accent); }
+.play-icon { width: 44px; height: 44px; flex: none; display: grid; place-items: center; border-radius: 12px; background: var(--accent); color: var(--on-accent); }
+.play-icon .i { width: 26px; height: 26px; }
+.play-text { flex: 1; min-width: 0; display: grid; gap: 2px; }
+.play-text b { font-size: 15px; }
+.play-text small { font-size: 12.5px; color: var(--muted); }
+.steps { margin: 0; padding: 0 4px 8px 22px; display: grid; gap: 8px; font-size: 14px; line-height: 1.4; }
+.steps code { color: var(--accent); word-break: break-all; }
 
 .game-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(104px, 1fr)); gap: 10px; }
 .game {
@@ -451,6 +481,8 @@ body.immersive .topbar, body.immersive .tabbar, body.immersive .screen-bar { dis
 .sheet-options { display: flex; flex-wrap: wrap; gap: 8px; padding: 0 0 6px; }
 .sheet-options button { flex: 1 0 auto; height: 40px; padding: 0 12px; border-radius: 10px; background: var(--surface-2); font-weight: 600; font-size: 14px; }
 .sheet-options button.on { background: var(--accent); color: var(--on-accent); }
+.sheet-options.big { flex-wrap: nowrap; }
+.sheet-options.big button { flex: 1 1 0; height: 48px; font-size: 16px; }
 .sheet-label { font-size: 13px; color: var(--muted); font-weight: 600; padding: 6px 4px 0; }
 
 .page { position: fixed; inset: 0; z-index: 40; background: var(--bg); display: flex; flex-direction: column; }
@@ -478,6 +510,55 @@ body.immersive .topbar, body.immersive .tabbar, body.immersive .screen-bar { dis
 .toast.show { opacity: 1; transform: translate(-50%, 0); }
 .toast.err { background: #8a2323; }
 
+/* --- controle de videogame (por cima da tela do PC) --------------------- */
+
+/* Tamanho (--pad-scale) e transparência dos botões (--pad-alpha) vêm das configurações. */
+.gamepad {
+  --pad-scale: 1; --pad-alpha: .6;
+  --stick: calc(clamp(96px, 26vmin, 140px) * var(--pad-scale));
+  --face: calc(clamp(40px, 10vmin, 54px) * var(--pad-scale));
+  position: absolute; inset: 0; pointer-events: none; z-index: 5;
+}
+.gamepad > *, .gamepad .pad-btn { pointer-events: auto; }
+.gamepad > * { position: absolute; }
+.pad-btn {
+  display: grid; place-items: center;
+  min-width: 52px; height: 40px; padding: 0 8px;
+  border-radius: 12px;
+  background: rgba(20, 22, 28, var(--pad-alpha)); color: #fff;
+  border: 1.5px solid rgba(255, 255, 255, calc(var(--pad-alpha) * .5));
+  font-weight: 800; font-size: 14px;
+  backdrop-filter: blur(2px);
+  touch-action: none; user-select: none; -webkit-user-select: none;
+}
+.pad-btn.on { background: rgba(79, 140, 255, .85); border-color: #fff; }
+.pad-btn.small { min-width: 0; height: 32px; font-size: 12px; padding: 0 10px; }
+.pad-center { left: 50%; top: 10px; transform: translateX(-50%); display: flex; gap: 8px; }
+.pad-thumbs { left: 50%; bottom: 14px; transform: translateX(-50%); display: flex; gap: 8px; }
+.pad-stick {
+  width: var(--stick); height: var(--stick); border-radius: 50%;
+  background: rgba(20, 22, 28, calc(var(--pad-alpha) * .8)); border: 2px solid rgba(255, 255, 255, calc(var(--pad-alpha) * .5));
+  touch-action: none;
+}
+/* Área de toque ~40% maior que o desenho: o dedo não precisa acertar a base. */
+.pad-stick::before { content: ""; position: absolute; inset: -20%; border-radius: 50%; }
+.gamepad > :not(.pad-stick) { z-index: 1; }  /* os botões ganham da área extra do analógico */
+.pad-stick.held { border-color: rgba(255, 255, 255, .6); }
+.pad-stick[data-stick="right"] { right: calc(20px + var(--face) * 3); bottom: 14px; }
+.pad-stick .knob {
+  position: absolute; left: 50%; top: 50%;
+  width: 44%; height: 44%; margin: -22% 0 0 -22%; border-radius: 50%;
+  background: rgba(255, 255, 255, .6); pointer-events: none;
+}
+.pad-dpad, .pad-abxy { display: grid; grid-template-columns: repeat(3, var(--face)); grid-template-rows: repeat(3, var(--face)); gap: 2px; }
+.pad-dpad { left: calc(24px + var(--stick)); bottom: 14px; grid-template-areas: ". u ." "l . r" ". d ."; }
+.pad-dpad .pad-btn, .pad-abxy .pad-btn { min-width: 0; width: 100%; height: 100%; padding: 0; }
+.pad-abxy { right: 10px; bottom: 14px; grid-template-areas: ". y ." "x . b" ". a ."; }
+.pad-btn.face { border-radius: 50%; font-size: 17px; }
+.pad-btn.a { color: #5be37d; } .pad-btn.b { color: #ff6b6b; } .pad-btn.x { color: #6aa8ff; } .pad-btn.y { color: #ffd34d; }
+.pad-btn.face.on { color: #fff; }
+.icon-btn.on { background: var(--accent-soft); color: var(--accent); }
+
 /* --- celular deitado: o menu vira uma coluna e a tela do PC ganha a altura toda --- */
 
 @media (orientation: landscape) and (max-height: 540px) {
@@ -499,3 +580,32 @@ body.immersive .topbar, body.immersive .tabbar, body.immersive .screen-bar { dis
   .kbd-input { min-height: 38px; padding: 6px 12px; }
   .toast { bottom: 16px; }
 }
+
+/* --- teclas de jogo: seguram enquanto o dedo está em cima, vários dedos ao mesmo tempo --- */
+
+.game-keys { --gk: clamp(40px, 11vmin, 52px); position: absolute; inset: 0; pointer-events: none; z-index: 5; }
+.gk-wasd, .gk-rest { position: absolute; bottom: 12px; display: grid; gap: 4px; pointer-events: none; }
+.gk-wasd { left: 12px; grid-template-columns: repeat(3, var(--gk)); grid-template-rows: repeat(2, var(--gk)); grid-template-areas: ". w ." "a s d"; }
+.gk-rest { right: 12px; display: flex; flex-wrap: wrap; justify-content: flex-end; max-width: calc(var(--gk) * 5 + 16px); }
+.gk {
+  pointer-events: auto; min-width: var(--gk); height: var(--gk); padding: 0 6px; border-radius: 10px;
+  background: rgba(20, 22, 28, .5); color: #fff; border: 1.5px solid rgba(255, 255, 255, .3);
+  font-weight: 800; font-size: 14px; backdrop-filter: blur(2px);
+  touch-action: none; user-select: none; -webkit-user-select: none;
+}
+.gk.wide { min-width: calc(var(--gk) * 2 + 4px); }
+.gk.on { background: rgba(79, 140, 255, .85); border-color: #fff; }
+
+/* --- botões do mouse flutuantes (tela cheia) --- */
+
+.float-mouse { position: absolute; z-index: 6; left: 10px; top: 10px; display: flex; flex-direction: column; gap: 6px; }
+.fbtn {
+  width: 52px; height: 40px; border-radius: 12px; display: grid; place-items: center;
+  background: rgba(20, 22, 28, .45); color: #fff; border: 1.5px solid rgba(255, 255, 255, .28);
+  font-weight: 700; font-size: 13px; backdrop-filter: blur(2px); touch-action: none;
+}
+.fbtn:active { background: rgba(79, 140, 255, .85); }
+.fbtn .i { width: 20px; height: 20px; }
+
+.keys-edit { display: flex; gap: 8px; align-items: center; }
+.keys-edit .field { flex: 1; min-width: 0; }

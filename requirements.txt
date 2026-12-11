@@ -1,6 +1,10 @@
 aiohttp>=3.10
+# Som do PC no celular: Opus (libopus que vem dentro do PyAV).
+av>=14
 mss>=10.2
 pillow>=11
 psutil>=6
 pycaw>=20240316
 segno>=1.6
+# Controle virtual de Xbox; na primeira instalação abre o instalador do driver ViGEmBus.
+vgamepad>=0.1

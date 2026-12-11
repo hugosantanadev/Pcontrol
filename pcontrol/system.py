@@ -8,6 +8,7 @@ import shutil
 import socket
 import subprocess
 import time
+from concurrent.futures import ThreadPoolExecutor
 from ctypes import wintypes
 
 import psutil
@@ -20,6 +21,11 @@ shell32 = ctypes.WinDLL("shell32", use_last_error=True)
 dwmapi = ctypes.WinDLL("dwmapi")
 
 CREATE_NO_WINDOW = 0x08000000
+
+# Volume (pycaw) usa COM: tudo numa thread própria, com COM inicializado, fora do event loop.
+com_executor = ThreadPoolExecutor(
+    max_workers=1, thread_name_prefix="com", initializer=lambda: ctypes.windll.ole32.CoInitialize(None)
+)
 
 TAILSCALE_NETS = [ipaddress.ip_network("100.64.0.0/10"), ipaddress.ip_network("fd7a:115c:a1e0::/48")]
 LAN_NETS = [
@@ -97,16 +103,80 @@ def tailscale_dns_name() -> str | None:
 
 ES_CONTINUOUS = 0x80000000
 ES_SYSTEM_REQUIRED = 0x00000001
+ES_DISPLAY_REQUIRED = 0x00000002
+
+_awake = {"system": False, "display": False}
+
+
+def _apply_awake():
+    flags = ES_CONTINUOUS
+    if _awake["system"]:
+        flags |= ES_SYSTEM_REQUIRED
+    if _awake["display"]:
+        flags |= ES_DISPLAY_REQUIRED
+    kernel32.SetThreadExecutionState(ctypes.c_uint(flags))
 
 
 def keep_awake(on: bool):
-    """Vale para a thread que chama: sempre chamar pela thread principal."""
-    flags = ES_CONTINUOUS | (ES_SYSTEM_REQUIRED if on else 0)
-    kernel32.SetThreadExecutionState(ctypes.c_uint(flags))
+    """Não deixa o PC dormir. Vale para a thread que chama: sempre pela thread principal."""
+    _awake["system"] = on
+    _apply_awake()
+
+
+def keep_display_on(on: bool):
+    """Não deixa o monitor apagar (nem o PC bloquear por inatividade) enquanto alguém assiste a
+    tela pelo celular: com o monitor apagado a captura para. O Parsec faz o mesmo durante a
+    transmissão. Thread principal, como keep_awake."""
+    _awake["display"] = on
+    _apply_awake()
+
+
+# --- agendamento -------------------------------------------------------------
+
+ABOVE_NORMAL_PRIORITY_CLASS = 0x8000
+PROCESS_POWER_THROTTLING_EXECUTION_SPEED = 0x1
+PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION = 0x4
+ProcessPowerThrottling = 4
+
+
+class _PowerThrottlingState(ctypes.Structure):
+    _fields_ = [("Version", wintypes.ULONG), ("ControlMask", wintypes.ULONG), ("StateMask", wintypes.ULONG)]
+
+
+def tune_process() -> dict:
+    """Ajustes do Windows para a transmissão ficar em dia. Retorna o que funcionou.
+
+    - Timer de 1 ms: sem ele toda espera do asyncio arredonda para ~15,6 ms (um "sleep" de
+      33 ms para 30 fps vira 47 ms). O Parsec chama timeBeginPeriod(1) ao iniciar.
+    - Prioridade acima do normal: captura e compressão não ficam para trás quando um jogo ou
+      programa pesado ocupa a CPU. O Parsec usa prioridade ALTA; aqui fica um degrau abaixo
+      para nunca competir com o próprio jogo/sistema.
+    - Sem modo de economia (EcoQoS): o servidor roda sem janela, e o Windows pode tratá-lo
+      como processo de fundo e reduzir a CPU dele ou ignorar o timer de 1 ms.
+    """
+    done = {}
+    done["timer_1ms"] = ctypes.windll.winmm.timeBeginPeriod(1) == 0
+    process = wintypes.HANDLE(-1)  # GetCurrentProcess()
+    done["prioridade"] = bool(kernel32.SetPriorityClass(process, ABOVE_NORMAL_PRIORITY_CLASS))
+    state = _PowerThrottlingState(
+        1,
+        PROCESS_POWER_THROTTLING_EXECUTION_SPEED | PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
+        0,
+    )
+    try:
+        done["sem_economia"] = bool(
+            kernel32.SetProcessInformation(process, ProcessPowerThrottling, ctypes.byref(state), ctypes.sizeof(state))
+        )
+    except AttributeError:  # Windows antigo
+        done["sem_economia"] = False
+    return done
 
 
 def _run(args):
     subprocess.Popen(args, creationflags=CREATE_NO_WINDOW)
+
+
+POWER_ACTIONS = {"lock", "screen_off", "sleep", "shutdown", "restart", "cancel"}
 
 
 def power(action: str, delay: int = 0):
@@ -366,9 +436,29 @@ def processes():
     return result
 
 
+def _protected() -> set[int]:
+    """O próprio servidor e quem o mantém de pé (supervisor, lançador do venv): o gerenciador de
+    tarefas do celular nunca pode derrubá-los, nem matando o grupo "python" inteiro."""
+    pids = {os.getpid()}
+    try:
+        proc = psutil.Process()
+        for parent in proc.parents():
+            name = (parent.name() or "").lower()
+            if not name.startswith("python"):
+                break  # acima do Python (explorer, cmd, serviço): não é nosso
+            pids.add(parent.pid)
+    except psutil.Error:
+        pass
+    return pids
+
+
 def kill(pids: list[int]):
     killed, denied = 0, 0
+    protected = _protected()
     for pid in pids:
+        if int(pid) in protected:
+            denied += 1
+            continue
         try:
             psutil.Process(int(pid)).kill()
             killed += 1

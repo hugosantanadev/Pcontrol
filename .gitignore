@@ -2,6 +2,9 @@
 __pycache__/
 config.json
 config.tmp
+config.json.bak
+config.json.estragado
+pcontrol.log.*
 cache/
 pcontrol.log
 dist/
@@ -9,3 +12,8 @@ android/.gradle/
 android/build/
 android/app/build/
 android/local.properties
+# Instalação do Parsec copiada para estudo: binários de terceiros, não versionar.
+Parsec/
+
+# Ferramentas locais do Claude Code (skills instaladas neste PC)
+.claude/

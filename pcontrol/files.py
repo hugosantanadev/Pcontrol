@@ -71,6 +71,20 @@ def list_dir(path: str, show_hidden: bool):
     return {"path": str(base), "parent": parent, "entries": entries}
 
 
+def make_dir(folder: Path, name: str) -> Path:
+    target = folder / check_name(name)
+    target.mkdir()
+    return target
+
+
+def rename(path: Path, name: str) -> Path:
+    target = path.with_name(check_name(name))
+    if target.exists():
+        raise ValueError("já existe um item com esse nome")
+    path.rename(target)
+    return target
+
+
 def unique_path(folder: Path, name: str) -> Path:
     target = folder / name
     stem, suffix = os.path.splitext(name)

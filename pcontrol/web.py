@@ -2,10 +2,12 @@
 
 import asyncio
 import hashlib
+import ipaddress
 import json
 import logging
 import os
 import socket
+import threading
 import time
 from pathlib import Path
 from urllib.parse import quote, urlsplit
@@ -14,11 +16,18 @@ import aiohttp
 import segno
 from aiohttp import WSMsgType, web
 
-from . import VERSION, apps, files, inputs, screen, system, youtube
+from . import VERSION, apps, audio, files, gamepad, inputs, screen, sunshine, system, video, youtube
 from .config import SESSION_DAYS, Config
 
 COOKIE = "pc_session"
 PUBLIC_API = {"/api/login", "/api/ping"}
+SAFE_METHODS = {"GET", "HEAD", "OPTIONS"}
+# Nomes que só existem dentro de casa/do Tailscale: nenhum site da internet consegue apontar
+# um desses para o PC (é isso que barra o "DNS rebinding").
+LOCAL_SUFFIXES = (".ts.net", ".local", ".lan", ".home.arpa", ".internal")
+LOGIN_FAILS_PER_IP = 8
+LOGIN_FAILS_TOTAL = 30  # somando todos os IPs: barra quem troca de IP para continuar tentando
+LOGIN_WINDOW = 300
 APPS_CACHE_SECONDS = 600
 
 log = logging.getLogger("pcontrol")
@@ -44,6 +53,38 @@ def _client_kind(request) -> str | None:
     return system.classify_ip(request.remote or "")
 
 
+def _host_allowed(request) -> bool:
+    """O endereço digitado no navegador tem de ser do próprio PC: um IP, o nome do PC na rede ou
+    um nome do Tailscale. Um site qualquer que faça o próprio domínio apontar para o IP do PC
+    (DNS rebinding) cai fora aqui, mesmo dentro da rede de casa."""
+    try:
+        host = urlsplit("//" + request.host).hostname or ""
+    except ValueError:
+        return False
+    host = host.rstrip(".").lower()
+    try:
+        ipaddress.ip_address(host)
+        return True
+    except ValueError:
+        pass
+    if host == "localhost" or "." not in host or host.endswith(LOCAL_SUFFIXES):
+        return True
+    extra = {h.lower() for h in _state(request).config.get("allowed_hosts") or []}
+    return host in extra or host == socket.getfqdn().lower()
+
+
+def _origin_ok(request) -> bool:
+    """Pedidos que mudam algo (POST etc.) vindos de um navegador trazem Origin: ele tem de ser a
+    própria página do PControl. Bloqueia outra página, até de outra porta do mesmo PC, de mandar
+    comandos usando o login de quem está com o PControl aberto. Sem Origin = app/curl: ok."""
+    if request.method in SAFE_METHODS:
+        return True
+    origin = request.headers.get("Origin")
+    if not origin:
+        return True
+    return urlsplit(origin).netloc.lower() == request.host.lower()
+
+
 async def _blocking(func, *args, executor=None):
     return await asyncio.get_running_loop().run_in_executor(executor, func, *args)
 
@@ -56,10 +97,17 @@ async def guard(request: web.Request, handler):
     kind = _client_kind(request)
     if kind is None or (kind == "lan" and not state.config.get("allow_lan")):
         return web.Response(status=403, text="Acesso negado para este endereço.")
+    if not _host_allowed(request):
+        log.warning("pedido recusado: nome de servidor estranho %r vindo de %s", request.host, request.remote)
+        return web.Response(status=421, text="Endereço não reconhecido.")
+    if not _origin_ok(request):
+        log.warning("pedido recusado: origem %r em %s %s", request.headers.get("Origin"), request.method, request.path)
+        return web.Response(status=403, text="Origem não permitida.")
     path = request.path
     if path.startswith("/conectar") and kind != "local":
         return web.Response(status=403, text="Abra esta página no próprio PC.")
-    if (path.startswith("/api/") or path == "/ws") and path not in PUBLIC_API:
+    # /ws e tudo em /ws/ (o vídeo em /ws/video) exigem login, como a API.
+    if (path.startswith("/api/") or path == "/ws" or path.startswith("/ws/")) and path not in PUBLIC_API:
         if not state.config.check_session(request.cookies.get(COOKIE)):
             return web.json_response({"error": "login"}, status=401)
     try:
@@ -177,15 +225,22 @@ async def login(request):
     state = _state(request)
     ip = request.remote or "?"
     now = time.time()
-    recent = [t for t in state.failed_logins.get(ip, []) if now - t < 300]
+    # Limpa os IPs sem tentativa recente, para o dicionário não crescer para sempre.
+    for other in [k for k, ts in state.failed_logins.items() if not ts or now - ts[-1] > LOGIN_WINDOW]:
+        del state.failed_logins[other]
+    recent = [t for t in state.failed_logins.get(ip, []) if now - t < LOGIN_WINDOW]
     state.failed_logins[ip] = recent
-    if len(recent) >= 8:
+    total = sum(1 for ts in state.failed_logins.values() for t in ts if now - t < LOGIN_WINDOW)
+    if len(recent) >= LOGIN_FAILS_PER_IP or total >= LOGIN_FAILS_TOTAL:
+        if total >= LOGIN_FAILS_TOTAL:
+            log.warning("muitas senhas erradas de vários endereços: login pausado por alguns minutos")
         return web.json_response({"error": "Muitas tentativas. Espere 5 minutos."}, status=429)
     data = await _json(request)
     password = str(data.get("password", ""))
     ok = await _blocking(state.config.check_password, password)
     if not ok:
         recent.append(now)
+        log.warning("senha errada vinda de %s", ip)
         await asyncio.sleep(0.8)
         return web.json_response({"error": "Senha incorreta."}, status=403)
     token = state.config.new_session(request.headers.get("User-Agent", ""))
@@ -216,6 +271,8 @@ async def info(request):
         "tailscale": f"http://{ts}:{port}" if ts else None,
         "via": _client_kind(request),
         "keep_awake": state.config.get("keep_awake"),
+        "moonlight": await sunshine.info(state.http),
+        "video": {"v": video.PROTOCOL},
     })
 
 
@@ -249,40 +306,45 @@ async def power(request):
     data = await _json(request)
     action = str(data["action"])
     delay = int(data.get("delay", 0))
+    if action not in system.POWER_ACTIONS:
+        raise ValueError("ação desconhecida")
     # Responde antes de desligar/suspender, senão o celular fica sem resposta.
     asyncio.get_running_loop().call_later(0.4, system.power, action, delay)
     return web.json_response({"ok": True})
 
 
 async def get_volume(request):
-    return web.json_response(system.get_volume())
+    return web.json_response(await _blocking(system.get_volume, executor=system.com_executor))
 
 
 async def set_volume(request):
     data = await _json(request)
-    return web.json_response(system.set_volume(data.get("level"), data.get("muted")))
+    level, muted = data.get("level"), data.get("muted")
+    return web.json_response(await _blocking(system.set_volume, level, muted, executor=system.com_executor))
 
 
 async def press_key(request):
     data = await _json(request)
     keys = [str(k) for k in data["keys"]][:6]
-    inputs.press(keys, int(data.get("repeat", 1)))
+    inputs.run(inputs.press, keys, max(1, min(int(data.get("repeat", 1)), 500)))
     return web.json_response({"ok": True})
 
 
 async def type_text(request):
     data = await _json(request)
-    inputs.type_text(str(data["text"])[:20000])
+    done = inputs.run(inputs.type_text, str(data["text"])[:20000])
+    if done is not None:
+        await asyncio.wrap_future(done)
     return web.json_response({"ok": True})
 
 
 async def get_clipboard(request):
-    return web.json_response({"text": system.get_clipboard()})
+    return web.json_response({"text": await _blocking(system.get_clipboard)})
 
 
 async def set_clipboard(request):
     data = await _json(request)
-    system.set_clipboard(str(data["text"]))
+    await _blocking(system.set_clipboard, str(data["text"]))
     return web.json_response({"ok": True})
 
 
@@ -293,7 +355,8 @@ async def open_url(request):
         url = "https://" + url
     if not urlsplit(url).netloc:
         raise ValueError("link inválido")
-    os.startfile(url)
+    # O ShellExecute pode demorar segundos (abrir o navegador): fora do event loop.
+    await _blocking(os.startfile, url)
     return web.json_response({"ok": True})
 
 
@@ -353,11 +416,11 @@ async def launch(request):
     data = await _json(request)
     kind = data["kind"]
     if kind == "app":
-        apps.launch_app(str(data["id"]))
+        await _blocking(apps.launch_app, str(data["id"]))
     elif kind == "steam":
-        apps.launch_steam(str(data["id"]))
+        await _blocking(apps.launch_steam, str(data["id"]))
     elif kind == "file":
-        apps.launch_file(str(files.resolve(str(data["path"]))))
+        await _blocking(apps.launch_file, str(files.resolve(str(data["path"]))))
     else:
         raise ValueError("tipo desconhecido")
     return web.json_response({"ok": True})
@@ -369,7 +432,7 @@ async def favorites(request):
     favs = [f for f in state.config.get("favorites")]
     if data["action"] == "add":
         path = str(files.resolve(str(data["path"])))
-        if not os.path.exists(path):
+        if not await _blocking(os.path.exists, path):
             raise FileNotFoundError(path)
         fid = _favorite_id(path)
         if not any(f["id"] == fid for f in favs):
@@ -418,14 +481,14 @@ async def _play_youtube(url: str):
         await _blocking(system.window_action, tab["hwnd"], "focus")
         await asyncio.sleep(0.4)
         if system.foreground_window() == tab["hwnd"]:
-            inputs.press(["ctrl", "l"])
+            inputs.run(inputs.press, ["ctrl", "l"])
             await asyncio.sleep(0.2)
-            inputs.type_text(url)
-            inputs.press(["enter"])
+            inputs.run(inputs.type_text, url)
+            inputs.run(inputs.press, ["enter"])
             reused = True
     if not reused:
         previous = None
-        os.startfile(url)
+        await _blocking(os.startfile, url)
 
     # O Brave (e às vezes outros navegadores) abre o vídeo pausado. Espera a página
     # carregar e, se o navegador não estiver tocando nada, aperta K (play).
@@ -443,11 +506,11 @@ async def _play_youtube(url: str):
     if not video:
         return
     await asyncio.sleep(3)
-    if system.audio_playing(video["process"]):
+    if await _blocking(system.audio_playing, video["process"], executor=system.com_executor):
         return
     if system.foreground_window() == video["hwnd"]:
         log.info("vídeo abriu pausado; apertando play")
-        inputs.press(["k"])
+        inputs.run(inputs.press, ["k"])
 
 
 async def youtube_play(request):
@@ -482,7 +545,7 @@ async def list_files(request):
 
 async def download_file(request):
     path = files.resolve(request.query["path"])
-    if not path.is_file():
+    if not await _blocking(path.is_file):
         raise FileNotFoundError(str(path))
     disposition = "inline" if request.query.get("inline") == "1" else "attachment"
     return web.FileResponse(path, headers={
@@ -493,7 +556,7 @@ async def download_file(request):
 
 async def upload_files(request):
     folder = files.resolve(request.query["dir"])
-    if not folder.is_dir():
+    if not await _blocking(folder.is_dir):
         raise FileNotFoundError(str(folder))
     reader = await request.multipart()
     saved = []
@@ -501,12 +564,15 @@ async def upload_files(request):
         if not part.filename:
             continue
         name = files.check_name(os.path.basename(part.filename.replace("\\", "/")))
-        target = files.unique_path(folder, name)
+        target = await _blocking(files.unique_path, folder, name)
+        # Disco (ou pasta de rede) lento não pode travar o loop: o mouse do celular passa por ele.
+        fh = await _blocking(open, target, "wb")
         try:
-            with open(target, "wb") as fh:
-                while chunk := await part.read_chunk(512 * 1024):
-                    fh.write(chunk)
+            while chunk := await part.read_chunk(512 * 1024):
+                await _blocking(fh.write, chunk)
+            await _blocking(fh.close)
         except BaseException:
+            fh.close()
             target.unlink(missing_ok=True)
             raise
         saved.append(target.name)
@@ -516,25 +582,21 @@ async def upload_files(request):
 async def make_dir(request):
     data = await _json(request)
     folder = files.resolve(str(data["dir"]))
-    target = folder / files.check_name(str(data["name"]))
-    target.mkdir()
+    target = await _blocking(files.make_dir, folder, str(data["name"]))
     return web.json_response({"ok": True, "path": str(target)})
 
 
 async def rename_file(request):
     data = await _json(request)
     path = files.resolve(str(data["path"]))
-    target = path.with_name(files.check_name(str(data["name"])))
-    if target.exists():
-        raise ValueError("já existe um item com esse nome")
-    path.rename(target)
+    target = await _blocking(files.rename, path, str(data["name"]))
     return web.json_response({"ok": True, "path": str(target)})
 
 
 async def delete_file(request):
     data = await _json(request)
     path = files.resolve(str(data["path"]))
-    if not path.exists():
+    if not await _blocking(path.exists):
         raise FileNotFoundError(str(path))
     if path.parent == path:
         raise ValueError("não dá para apagar um disco inteiro")
@@ -544,11 +606,24 @@ async def delete_file(request):
 
 async def open_file(request):
     data = await _json(request)
-    apps.launch_file(str(files.resolve(str(data["path"]))))
+    await _blocking(apps.launch_file, str(files.resolve(str(data["path"]))))
     return web.json_response({"ok": True})
 
 
 # --- tela ao vivo (WebSocket) ---------------------------------------------
+
+# Quadros que o servidor pode mandar sem esperar o celular confirmar (o celular pede 2 ou 3).
+MAX_CREDITS = 4
+# Quanto a captura espera por uma tela nova antes de voltar ao loop.
+FRAME_WAIT = 0.05
+CURSOR_POLL = 0.04
+# A cada quanto o /ws confere se a resolução ou os monitores mudaram. No modo vídeo a página não
+# pede quadros JPEG, então essa conferência é o que mantém o cursor no lugar certo.
+DISPLAY_CHECK = 2.0
+KEEPALIVE = 2.0
+# Ping do WebSocket: conexão morta é derrubada em ~1,5x isto (e os botões presos são soltos).
+HEARTBEAT = 8.0
+
 
 class ScreenSession:
     def __init__(self, ws):
@@ -558,23 +633,111 @@ class ScreenSession:
         self.scale = 0.6
         self.quality = 55
         self.fps = 15
+        self.credits = 0
         self.want_frame = asyncio.Event()
-        self.previous: bytes | None = None
+        self.seq = 0  # último quadro mandado (0 = mandar o atual mesmo sem mudança)
+        self.gen = 0  # muda a cada "cfg": quadro capturado com a config antiga é descartado
+        self.size: tuple | None = None
         self.last_cursor = None
+        self.move_seq = 0  # último movimento do celular já aplicado (ele usa para prever o cursor)
+        self.cursor_wake = asyncio.Event()
+        self.cursor_hint: tuple[int, int] | None = None
+        self.cursor_target: tuple[int, int] | None = None
+        self.cursor_target_at = 0.0
         self.held_buttons: set[str] = set()
+        self.held_keys: dict[str, int] = {}  # teclas de jogo seguradas ("keystate"): nome -> VK
+        self.taps = 0  # ficha da última letra digitada (fica apertada TAP_HOLD)
+        self.ks_tokens = float(KEYSTATE_BURST)  # limite de "keystate" (balde de fichas)
+        self.ks_at = time.monotonic()
+        self.pad_on = False  # usa o controle virtual compartilhado (gamepad.manager)
+        self.bad = 0  # mensagens inválidas (só as 5 primeiras vão para o log)
+        self.monitors_gen = 0  # screen.monitors_gen da última lista mandada ao celular
+        self.display = None  # screen.display_signature() quando a lista foi lida
 
     @property
     def mon(self):
         return self.monitors[self.monitor] if self.monitors else {"left": 0, "top": 0, "width": 1, "height": 1}
 
 
+MAX_HELD_KEYS = 16
+TAP_HOLD = 0.030  # um caractere digitado fica ~2 quadros apertado (jogos que olham o teclado a cada quadro)
+KEYSTATE_RATE, KEYSTATE_BURST = 200.0, 50  # "keystate" que apertam: no máximo ~200/s por conexão
+
+
+# O teclado de verdade roda na fila do inputs (uma thread, em ordem); aqui fica só o estado.
+
+def _type(sess: ScreenSession, text: str):
+    skip = frozenset(sess.held_keys.values())  # tecla de jogo segurada não é apertada/solta de novo
+    if len(text) == 1:
+        sess.taps += 1
+        token = sess.taps
+        inputs.run(inputs.tap, sess, text, token, skip)
+        asyncio.get_running_loop().call_later(TAP_HOLD, inputs.run, inputs.release_tap, sess, token)
+        return
+    inputs.run(inputs.type_text, text, sess, skip)
+
+
+def _keystate(sess: ScreenSession, msg: dict):
+    """Tecla de jogo: desce ao apertar, sobe ao soltar. {"t":"keystate","k":"w","down":true}"""
+    name, down = msg["k"], msg["down"]
+    if not isinstance(name, str) or not isinstance(down, bool) or not 0 < len(name) <= 12:
+        raise ValueError("keystate inválido")
+    name = name.lower()
+    if down:
+        if name in sess.held_keys or len(sess.held_keys) >= MAX_HELD_KEYS:
+            return  # já está apertada (sem repetição automática)
+        now = time.monotonic()
+        sess.ks_tokens = min(KEYSTATE_BURST, sess.ks_tokens + (now - sess.ks_at) * KEYSTATE_RATE)
+        sess.ks_at = now
+        if sess.ks_tokens < 1:
+            return  # enxurrada: o "down" cai (o "up" de tecla segurada sempre passa)
+        sess.ks_tokens -= 1
+        vk = inputs.key_vk(name)
+        if vk:
+            sess.held_keys[name] = vk
+            inputs.run(inputs.send_vk, vk, True, sess)
+    else:
+        vk = sess.held_keys.pop(name, None)
+        if vk:
+            inputs.run(inputs.send_vk, vk, False, sess)
+
+
+def _release_all(sess: ScreenSession):
+    """Nunca deixar botão ou tecla presos quando a conexão cai."""
+    inputs.run(inputs.release_tap, sess)
+    for name in sess.held_buttons:
+        inputs.button(name, "up")
+    sess.held_buttons.clear()
+    for vk in sess.held_keys.values():
+        inputs.run(inputs.send_vk, vk, False)
+    sess.held_keys.clear()
+
+
 def _clamp(value, low, high):
     return max(low, min(high, value))
+
+
+def _cursor_base(sess: ScreenSession):
+    # Logo depois de um SendInput o GetCursorPos ainda pode dar a posição antiga; somar em cima
+    # dela perderia movimento. Então, por um instante, a referência é o último destino mandado.
+    if sess.cursor_target and time.monotonic() - sess.cursor_target_at < 0.1:
+        return sess.cursor_target
+    return inputs.cursor_pos()
+
+
+def _move(sess: ScreenSession, msg: dict, x: float, y: float):
+    sess.cursor_target = sess.cursor_hint = inputs.move_to(round(x), round(y))
+    sess.cursor_target_at = time.monotonic()
+    if "s" in msg:
+        sess.move_seq = int(msg["s"])
+    sess.cursor_wake.set()  # devolve a posição já, sem esperar o próximo ciclo
 
 
 def _handle_input(sess: ScreenSession, msg: dict):
     kind = msg.get("t")
     if kind == "frame":
+        # Cada "frame" libera n quadros (clientes antigos mandam um por vez, sem n).
+        sess.credits = min(sess.credits + _clamp(int(msg.get("n", 1)), 1, MAX_CREDITS), MAX_CREDITS)
         sess.want_frame.set()
     elif kind == "cfg":
         if "monitor" in msg:
@@ -585,15 +748,18 @@ def _handle_input(sess: ScreenSession, msg: dict):
             sess.quality = _clamp(int(msg["quality"]), 10, 95)
         if "fps" in msg:
             sess.fps = _clamp(int(msg["fps"]), 1, 30)
-        sess.previous = None
+        sess.gen += 1
+        sess.seq = 0
         sess.last_cursor = None
+        sess.cursor_wake.set()
     elif kind == "move":
-        inputs.move_by(round(float(msg["dx"])), round(float(msg["dy"])))
+        x, y = _cursor_base(sess)
+        _move(sess, msg, x + round(float(msg["dx"])), y + round(float(msg["dy"])))
     elif kind == "moveto":
         mon = sess.mon
         x = mon["left"] + _clamp(float(msg["x"]), 0.0, 1.0) * (mon["width"] - 1)
         y = mon["top"] + _clamp(float(msg["y"]), 0.0, 1.0) * (mon["height"] - 1)
-        inputs.move_to(round(x), round(y))
+        _move(sess, msg, x, y)
     elif kind == "btn":
         name = msg.get("b", "left")
         if name not in inputs.BUTTONS:
@@ -607,50 +773,130 @@ def _handle_input(sess: ScreenSession, msg: dict):
     elif kind == "scroll":
         inputs.scroll(_clamp(int(msg.get("dy", 0)), -2400, 2400), _clamp(int(msg.get("dx", 0)), -2400, 2400))
     elif kind == "text":
-        inputs.type_text(str(msg["s"])[:5000])
+        _type(sess, str(msg["s"])[:5000])
+    elif kind == "keystate":
+        _keystate(sess, msg)
     elif kind == "key":
-        inputs.press([str(k) for k in msg["keys"]][:6], _clamp(int(msg.get("n", 1)), 1, 200))
+        inputs.run(inputs.press, [str(k) for k in msg["keys"]][:6], _clamp(int(msg.get("n", 1)), 1, 200), sess)
+    elif kind == "pad":
+        entries = gamepad.parse_message(msg)
+        if entries is None:
+            raise ValueError("lote do controle inválido")
+        if sess.pad_on:
+            gamepad.manager.apply(sess, entries)
+
+
+def _pad_sender(ws):
+    """Vibração do jogo para esta conexão (ignora se ela já caiu)."""
+    async def send(obj):
+        if not ws.closed:
+            try:
+                await ws.send_json(obj)
+            except ConnectionError:
+                pass
+    return send
+
+
+async def _gamepad_switch(sess: ScreenSession, on: bool):
+    """Pluga/desplugar o controle virtual e avisa o celular se deu certo."""
+    if on and not sess.pad_on:
+        if not await gamepad.manager.acquire_async(sess, _pad_sender(sess.ws)):
+            await sess.ws.send_json({"t": "pad", "ok": False, "msg": gamepad.NO_DRIVER})
+            return
+        sess.pad_on = True
+    elif not on and sess.pad_on:
+        gamepad.manager.release(sess)
+        sess.pad_on = False
+    await sess.ws.send_json({"t": "pad", "ok": True, "on": sess.pad_on})
+
+
+async def _refresh_monitors(sess: ScreenSession):
+    """A resolução ou os monitores mudaram (jogo em tela cheia, monitor desligado): avisa o celular."""
+    sess.monitors_gen = screen.monitors_gen
+    sess.display = screen.display_signature()
+    sess.monitors = await _blocking(screen.list_monitors, executor=screen.executor)
+    sess.monitor = _clamp(sess.monitor, 0, max(len(sess.monitors) - 1, 0))
+    sess.last_cursor = None
+    sess.cursor_wake.set()
+    log.info("monitores mudaram: %s", [(m["width"], m["height"]) for m in sess.monitors])
+    await sess.ws.send_json({"t": "monitors", "monitors": sess.monitors})
 
 
 async def _frame_loop(sess: ScreenSession):
+    """Manda quadros enquanto houver crédito: o próximo é capturado enquanto o anterior ainda
+    viaja pela rede, então a ida e volta não limita mais o FPS."""
     loop = asyncio.get_running_loop()
     unavailable = False
+    next_at = 0.0
     while True:
-        await sess.want_frame.wait()
-        sess.want_frame.clear()
-        while True:
-            started = loop.time()
-            try:
-                jpeg, raw = await loop.run_in_executor(
-                    screen.executor, screen.grab, sess.monitor, sess.scale, sess.quality, sess.previous
-                )
-            except Exception as exc:
-                # Tela de bloqueio/UAC: o Windows não deixa capturar.
-                if not unavailable:
-                    log.info("captura indisponível: %r", exc)
-                    await sess.ws.send_json({"t": "status", "msg": "unavailable"})
-                    unavailable = True
-                sess.previous = None
-                await asyncio.sleep(1.5)
+        if sess.credits <= 0:
+            sess.want_frame.clear()
+            await sess.want_frame.wait()
+            continue
+        delay = next_at - loop.time()
+        if delay > 0:
+            await asyncio.sleep(delay)
+        started, gen = loop.time(), sess.gen
+        try:
+            jpeg, seq, size = await loop.run_in_executor(
+                screen.executor, screen.grab, sess.monitor, sess.scale, sess.quality, sess.seq, FRAME_WAIT
+            )
+        except Exception as exc:
+            # Tela de bloqueio/UAC: o Windows não deixa capturar.
+            if not unavailable:
+                log.info("captura indisponível: %r", exc)
+                await sess.ws.send_json({"t": "status", "msg": "unavailable"})
+                unavailable = True
+            sess.seq = 0
+            await asyncio.sleep(1.5)
+            continue
+        unavailable = False
+        if gen != sess.gen:
+            continue  # monitor/qualidade mudou durante a captura
+        if size and size != sess.size:
+            sess.size = size
+            mon = sess.mon
+            if size != (mon["width"], mon["height"]):
+                await _refresh_monitors(sess)
+                sess.seq = 0
                 continue
-            unavailable = False
-            sess.previous = raw
-            if jpeg is None:
-                await asyncio.sleep(0.15)
-                continue
-            break
+        if jpeg is None:
+            continue
+        sess.seq = seq
+        sess.credits -= 1
+        next_at = started + 1 / sess.fps
         await sess.ws.send_bytes(jpeg)
-        wait = 1 / sess.fps - (loop.time() - started)
-        if wait > 0:
-            await asyncio.sleep(wait)
 
 
 async def _cursor_loop(sess: ScreenSession):
+    loop = asyncio.get_running_loop()
+    last_sent = loop.time()
+    next_check = loop.time() + DISPLAY_CHECK
     while True:
-        await asyncio.sleep(0.04)
-        x, y = inputs.cursor_pos()
-        key = (x, y, sess.monitor)
+        try:
+            await asyncio.wait_for(sess.cursor_wake.wait(), CURSOR_POLL)
+        except asyncio.TimeoutError:
+            pass
+        sess.cursor_wake.clear()
+        if loop.time() >= next_check:
+            next_check = loop.time() + DISPLAY_CHECK
+            if screen.display_signature() != sess.display:
+                await _refresh_monitors(sess)
+        if sess.monitors_gen != screen.monitors_gen:
+            # Outra conexão (o vídeo, por exemplo) viu a resolução ou os monitores mudarem.
+            await _refresh_monitors(sess)
+        if sess.cursor_hint:
+            (x, y), sess.cursor_hint = sess.cursor_hint, None
+        else:
+            x, y = inputs.cursor_pos()
+        visible = inputs.cursor_visible()
+        key = (x, y, sess.monitor, sess.move_seq, visible)
+        now = loop.time()
         if key == sess.last_cursor:
+            if now - last_sent >= KEEPALIVE:
+                # Sinal de vida: o celular reconecta se ficar muito tempo sem ouvir nada.
+                await sess.ws.send_json({"t": "ka"})
+                last_sent = now
             continue
         sess.last_cursor = key
         mon = sess.mon
@@ -658,39 +904,131 @@ async def _cursor_loop(sess: ScreenSession):
             "t": "cursor",
             "x": round((x - mon["left"] + 0.5) / mon["width"], 5),
             "y": round((y - mon["top"] + 0.5) / mon["height"], 5),
+            "s": sess.move_seq,
+            "v": 1 if visible else 0,  # jogo escondeu o ponteiro: o celular esconde também
         })
+        last_sent = now
+
+
+_viewers = [0]  # conexões de tela ao vivo abertas (o monitor do PC fica aceso enquanto > 0)
+
+
+def _watching(on: bool):
+    """Conta quem assiste a tela ao vivo (imagens ou vídeo). Pela thread principal, como keep_awake."""
+    _viewers[0] += 1 if on else -1
+    if on and _viewers[0] == 1:
+        system.keep_display_on(True)
+    elif not on and _viewers[0] == 0:
+        system.keep_display_on(False)
 
 
 async def websocket(request):
     origin = request.headers.get("Origin")
     if origin and urlsplit(origin).netloc != request.host:
         raise web.HTTPForbidden()
-    ws = web.WebSocketResponse(heartbeat=20, compress=False, max_msg_size=1024 * 1024)
+    ws = web.WebSocketResponse(heartbeat=HEARTBEAT, compress=False, max_msg_size=1024 * 1024)
     await ws.prepare(request)
     sess = ScreenSession(ws)
+    sess.monitors_gen = screen.monitors_gen
+    sess.display = screen.display_signature()
     sess.monitors = await _blocking(screen.list_monitors, executor=screen.executor)
     await ws.send_json({"t": "hello", "monitors": sess.monitors, "host": socket.gethostname()})
+    background = request.app["background"]
+
+    def watch(task: asyncio.Task):
+        # Se o envio de quadros ou do cursor morrer, derruba a conexão: o celular reconecta
+        # sozinho, em vez de ficar com a tela congelada e a conexão aparentemente viva.
+        if task.cancelled() or task.exception() is None:
+            return
+        log.info("tela ao vivo parou (%r); fechando a conexão", task.exception())
+        if not ws.closed:
+            closing = asyncio.ensure_future(ws.close())
+            background.add(closing)
+            closing.add_done_callback(background.discard)
+
     tasks = [asyncio.create_task(_frame_loop(sess)), asyncio.create_task(_cursor_loop(sess))]
+    for task in tasks:
+        task.add_done_callback(watch)
+    _watching(True)
     try:
         async for msg in ws:
             if msg.type != WSMsgType.TEXT:
                 continue
             try:
-                _handle_input(sess, json.loads(msg.data))
-            except (ValueError, KeyError, TypeError) as exc:
-                log.info("mensagem inválida: %r", exc)
+                data = json.loads(msg.data)
+                if data.get("t") == "pad-on":
+                    await _gamepad_switch(sess, bool(data.get("on")))
+                else:
+                    _handle_input(sess, data)
+            except (ValueError, KeyError, TypeError, AttributeError, RecursionError) as exc:
+                # JSON aninhado demais vira RecursionError: é só mais uma mensagem inválida.
+                sess.bad += 1
+                if sess.bad <= 5:
+                    log.info("mensagem inválida: %s", type(exc).__name__ if isinstance(exc, RecursionError) else repr(exc)[:200])
+                elif sess.bad == 6:
+                    log.info("mensagens inválidas demais desta conexão; parando de registrar")
+            except Exception:
+                log.exception("falha ao tratar mensagem do celular")
     finally:
         for task in tasks:
             task.cancel()
-        # Nunca deixar um botão "preso" se a conexão cair no meio de um arrasto.
-        for name in sess.held_buttons:
-            inputs.button(name, "up")
+        _watching(False)
+        # Nunca deixar botão ou tecla "presos" se a conexão cair no meio de um arrasto ou de uma corrida.
+        _release_all(sess)
+        if sess.pad_on:
+            gamepad.manager.release(sess)  # solta só o que esta conexão segurava
+    return ws
+
+
+def _nodelay(request):
+    """Cada quadro sai na hora (sem o algoritmo de Nagle). O asyncio já liga; aqui só confere."""
+    sock = request.transport.get_extra_info("socket") if request.transport else None
+    if sock is None:
+        return
+    try:
+        if not sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY):
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    except (OSError, AttributeError):
+        pass
+
+
+async def video_websocket(request):
+    """Tela ao vivo em vídeo H.264 (app Android). Mesmas regras de acesso do /ws: login (no guard),
+    endereço do PC e, se vier Origin, tem de ser a própria página."""
+    origin = request.headers.get("Origin")
+    if origin and urlsplit(origin).netloc != request.host:
+        raise web.HTTPForbidden()
+    ws = web.WebSocketResponse(heartbeat=HEARTBEAT, compress=False, max_msg_size=video.MAX_MESSAGE)
+    await ws.prepare(request)
+    _nodelay(request)
+    await video.VideoSession(ws, request.app["video"], _watching, request.remote).run()
     return ws
 
 
 # --- app -------------------------------------------------------------------
 
+def _quiet_resets(loop, previous):
+    """Celular que some sem fechar a conexão faz o Proactor do Windows reclamar (WinError 10054/10053
+    em _call_connection_lost). É normal: vai para o debug. Todo o resto segue como antes."""
+    def handler(loop, context):
+        exc = context.get("exception")
+        where = f"{context.get('message', '')} {context.get('handle', '')}"
+        if isinstance(exc, (ConnectionResetError, ConnectionAbortedError)) and "_call_connection_lost" in where:
+            log.debug("conexão encerrada pelo outro lado: %s", exc)
+            return
+        if previous is not None:
+            previous(loop, context)
+        else:
+            loop.default_exception_handler(context)
+    return handler
+
+
 async def _on_startup(app):
+    loop = asyncio.get_running_loop()
+    loop.set_exception_handler(_quiet_resets(loop, loop.get_exception_handler()))
+    video.configure(app["state"].config if "state" in app else None)
+    threading.Thread(target=audio.warm, name="áudio-preparo", daemon=True).start()
+    gamepad.manager.warm()  # carrega o vgamepad fora do asyncio (o primeiro toque no controle já responde)
     state: State = app["state"]
     state.http = aiohttp.ClientSession()
 
@@ -704,6 +1042,8 @@ async def _on_startup(app):
 
 
 async def _on_cleanup(app):
+    gamepad.manager.close(wait=True)
+    audio.hub.close(wait=2.0)
     state: State = app["state"]
     if state.http:
         await state.http.close()
@@ -713,6 +1053,7 @@ def create_app(state: State) -> web.Application:
     app = web.Application(middlewares=[guard], client_max_size=8 * 1024 * 1024)
     app["state"] = state
     app["background"] = set()
+    app["video"] = []  # sessões de vídeo abertas
     app.on_startup.append(_on_startup)
     app.on_cleanup.append(_on_cleanup)
     app.add_routes([
@@ -720,6 +1061,7 @@ def create_app(state: State) -> web.Application:
         web.get("/conectar", connect_page),
         web.get("/app.apk", download_apk),
         web.get("/ws", websocket),
+        web.get("/ws/video", video_websocket),
         web.get("/api/ping", ping),
         web.post("/api/login", login),
         web.post("/api/logout", logout),

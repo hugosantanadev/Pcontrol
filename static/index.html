@@ -26,6 +26,7 @@
     <symbol id="i-file" viewBox="0 0 24 24"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/></symbol>
     <symbol id="i-drive" viewBox="0 0 24 24"><path d="M22 12H2M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11zM6 16h.01M10 16h.01"/></symbol>
     <symbol id="i-keyboard" viewBox="0 0 24 24"><rect x="2" y="5" width="20" height="14" rx="2"/><path d="M6 9h.01M10 9h.01M14 9h.01M18 9h.01M6 13h.01M18 13h.01M10 13h4M7 16h10"/></symbol>
+    <symbol id="i-keys" viewBox="0 0 24 24"><rect x="8.5" y="3" width="7" height="7" rx="1.5"/><rect x="1.5" y="14" width="7" height="7" rx="1.5"/><rect x="8.5" y="14" width="7" height="7" rx="1.5"/><rect x="15.5" y="14" width="7" height="7" rx="1.5"/></symbol>
     <symbol id="i-maximize" viewBox="0 0 24 24"><path d="M8 3H5a2 2 0 0 0-2 2v3M21 8V5a2 2 0 0 0-2-2h-3M3 16v3a2 2 0 0 0 2 2h3M16 21h3a2 2 0 0 0 2-2v-3"/></symbol>
     <symbol id="i-minimize" viewBox="0 0 24 24"><path d="M8 3v3a2 2 0 0 1-2 2H3M21 8h-3a2 2 0 0 1-2-2V3M3 16h3a2 2 0 0 1 2 2v3M16 21v-3a2 2 0 0 1 2-2h3"/></symbol>
     <symbol id="i-zoom-in" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m21 21-4.3-4.3M11 8v6M8 11h6"/></symbol>
@@ -100,14 +101,52 @@
         <button id="zoom-out" class="icon-btn" aria-label="Diminuir zoom"><svg class="i"><use href="#i-zoom-out"/></svg></button>
         <span id="zoom-label" class="zoom-label">1x</span>
         <button id="zoom-in" class="icon-btn" aria-label="Aumentar zoom"><svg class="i"><use href="#i-zoom-in"/></svg></button>
+        <button id="keys-btn" class="icon-btn" aria-label="Teclas de jogo"><svg class="i"><use href="#i-keys"/></svg></button>
+        <button id="pad-btn" class="icon-btn" aria-label="Controle de videogame"><svg class="i"><use href="#i-gamepad"/></svg></button>
         <button id="screen-settings" class="icon-btn" aria-label="Qualidade"><svg class="i"><use href="#i-sliders"/></svg></button>
         <button id="immersive-btn" class="icon-btn" aria-label="Tela cheia"><svg class="i"><use href="#i-maximize"/></svg></button>
       </div>
       <div id="viewport" class="viewport">
-        <img id="screen-img" alt="" draggable="false">
+        <canvas id="screen-img"></canvas>
+        <div id="video-hole" class="video-hole"></div>
         <div id="cursor" class="cursor"><svg viewBox="0 0 24 24"><path d="M5 3l14 7.5-6.2 1.6L10 18z"/></svg></div>
         <div id="screen-status" class="screen-status">Conectando…</div>
         <div id="gesture-hint" class="gesture-hint" hidden></div>
+        <div id="game-keys" class="game-keys" hidden></div>
+        <div id="float-mouse" class="float-mouse" hidden>
+          <button class="fbtn" data-fbtn="left">Esq</button>
+          <button class="fbtn" data-fbtn="right">Dir</button>
+          <button id="float-kbd" class="fbtn" aria-label="Teclado"><svg class="i"><use href="#i-keyboard"/></svg></button>
+        </div>
+        <div id="pad" class="gamepad" hidden>
+          <button class="pad-btn shoulder" data-trigger="left" style="left:10px;top:10px">LT</button>
+          <button class="pad-btn shoulder" data-pad="lb" style="left:72px;top:10px">LB</button>
+          <button class="pad-btn shoulder" data-pad="rb" style="right:72px;top:10px">RB</button>
+          <button class="pad-btn shoulder" data-trigger="right" style="right:10px;top:10px">RT</button>
+          <div class="pad-center">
+            <button class="pad-btn small" data-pad="back">Back</button>
+            <button class="pad-btn small" data-pad="guide">Xbox</button>
+            <button class="pad-btn small" data-pad="start">Start</button>
+          </div>
+          <div class="pad-stick" data-stick="left" style="left:14px;bottom:14px"><div class="knob"></div></div>
+          <div class="pad-dpad">
+            <button class="pad-btn" data-pad="up" style="grid-area:u">▲</button>
+            <button class="pad-btn" data-pad="left" style="grid-area:l">◀</button>
+            <button class="pad-btn" data-pad="right" style="grid-area:r">▶</button>
+            <button class="pad-btn" data-pad="down" style="grid-area:d">▼</button>
+          </div>
+          <div class="pad-abxy">
+            <button class="pad-btn face y" data-pad="y" style="grid-area:y">Y</button>
+            <button class="pad-btn face x" data-pad="x" style="grid-area:x">X</button>
+            <button class="pad-btn face b" data-pad="b" style="grid-area:b">B</button>
+            <button class="pad-btn face a" data-pad="a" style="grid-area:a">A</button>
+          </div>
+          <div class="pad-stick" data-stick="right"><div class="knob"></div></div>
+          <div class="pad-thumbs">
+            <button class="pad-btn small" data-pad="l3">L3</button>
+            <button class="pad-btn small" data-pad="r3">R3</button>
+          </div>
+        </div>
       </div>
       <div class="mouse-bar">
         <button class="mbtn" data-btn="left">Esquerdo</button>
@@ -163,6 +202,14 @@
       <div class="search-row">
         <label class="search"><svg class="i"><use href="#i-search"/></svg><input id="apps-search" type="search" placeholder="Buscar app ou jogo"></label>
         <button id="apps-refresh" class="icon-btn" aria-label="Atualizar lista"><svg class="i"><use href="#i-refresh"/></svg></button>
+      </div>
+      <div id="moonlight-wrap" class="section" hidden>
+        <div class="section-head"><h2 class="section-title">Jogar</h2><button id="moonlight-help" class="link-btn">Primeira vez?</button></div>
+        <button id="moonlight" class="play-card">
+          <span class="play-icon"><svg class="i"><use href="#i-gamepad"/></svg></span>
+          <span class="play-text"><b>Jogar no Moonlight</b><small id="moonlight-sub">Menos atraso, até 120 fps e controle na tela</small></span>
+          <svg class="i"><use href="#i-external"/></svg>
+        </button>
       </div>
       <div id="open-windows-wrap" class="section">
         <h2 class="section-title">Abertos agora</h2>

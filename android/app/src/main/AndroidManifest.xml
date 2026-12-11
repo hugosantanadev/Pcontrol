@@ -3,6 +3,16 @@
 
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <!-- Wi-Fi em modo de baixa latência enquanto a tela do PC está aberta (o WifiLock pede estas duas). -->
+    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <!-- Vibrar o controle físico com o jogo e o navigator.vibrate() da página (permissão comum, sem pergunta). -->
+    <uses-permission android:name="android.permission.VIBRATE" />
+
+    <!-- Para saber se o Moonlight (jogar com pouco atraso) está instalado e abrir ele. -->
+    <queries>
+        <package android:name="com.limelight" />
+    </queries>
 
     <!-- O PC fala HTTP simples (na rede de casa ou dentro do túnel criptografado do Tailscale). -->
     <application
